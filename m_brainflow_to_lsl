@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""
+muse_brainflow_to_lsl.py
+
+Simple Bridge: BrainFlow (Muse family) -> LSL
+
+Usage:
+  python muse_brainflow_to_lsl.py --board muse_2 --mac AA:BB:CC:DD:EE:FF
+
+Dependencies:
+  pip install brainflow pylsl
+"""
+
+import argparse
+import time
+import sys
+from pylsl import StreamInfo, StreamOutlet, local_clock
+from brainflow.board_shim import BoardShim, BrainFlowInputParams, BoardIds, BrainFlowError
+
+BOARD_NAME_MAP = {
+    "muse_2": BoardIds.MUSE_2_BOARD,
+    "muse_2016": BoardIds.MUSE_2016_BOARD,
+    # add more mappings if required by your BrainFlow version
+}
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Forward Muse (via BrainFlow) EEG to an LSL stream")
+    p.add_argument("--board", required=True, choices=BOARD_NAME_MAP.keys(), help="Board name (muse_2 or muse_2016)")
+    p.add_argument("--mac", required=False, default="", help="MAC address of the Muse (optional but recommended for BLE)")
+    p.add_argument("--stream-name", default="MuseBrainFlow", help="LSL stream name")
+    p.add_argument("--buffer-seconds", type=float, default=4.0, help="Internal read buffer length (seconds)")
+    return p.parse_args()
+
+def main():
+    args = parse_args()
+    board_enum = BOARD_NAME_MAP[args.board]
+    board_id = board_enum.value
+    params = BrainFlowInputParams()
+    if args.mac:
+        params.mac_address = args.mac
+
+    BoardShim.enable_board_logger()
+    # create board shim
+    try:
+        board = BoardShim(board_id, params)
+    except Exception as e:
+        print("Failed to create BoardShim:", e, file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        print("Preparing session...")
+        board.prepare_session()
+        print("Starting data stream...")
+        board.start_stream()
+        sampling_rate = BoardShim.get_sampling_rate(board_id)
+        eeg_channels = BoardShim.get_eeg_channels(board_id)
+        n_channels = len(eeg_channels)
+        print(f"Sampling rate: {sampling_rate} Hz, EEG channels: {n_channels} -> indices {eeg_channels}")
+
+        # Create LSL stream for EEG channels (float32)
+        info = StreamInfo(args.stream_name, "EEG", n_channels, float(sampling_rate), "float32", "brainflow_muse")
+        outlet = StreamOutlet(info)
+
+        print("Streaming to LSL. Press Ctrl+C to stop.")
+        buf_len = int(args.buffer_seconds * sampling_rate)
+        while True:
+            # Read raw board data as numpy array shape (n_channels_total, n_samples)
+            data = board.get_board_data()
+            # If no data, sleep briefly and continue
+            if data.size == 0:
+                time.sleep(0.01)
+                continue
+            # For each available sample, push EEG channels to LSL
+            # data is indexed by channel; we select eeg_channels
+            import numpy as np
+            eeg_data = data[eeg_channels, :]
+            # iterate samples (column-wise)
+            for i in range(eeg_data.shape[1]):
+                sample = eeg_data[:, i].tolist()
+                timestamp = local_clock()
+                outlet.push_sample(sample, timestamp)
+            # tiny sleep to avoid busy-loop
+            time.sleep(0.001)
+
+    except KeyboardInterrupt:
+        print("Interrupted by user — stopping...")
+    except BrainFlowError as e:
+        print("BrainFlowError:", e, file=sys.stderr)
+    except Exception as e:
+        print("Error:", e, file=sys.stderr)
+    finally:
+        try:
+            board.stop_stream()
+        except Exception:
+            pass
+        try:
+            board.release_session()
+        except Exception:
+            pass
+        print("Session closed.")
+
+if __name__ == "__main__":
+    main()
